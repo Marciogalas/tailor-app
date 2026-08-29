@@ -53,8 +53,38 @@ const MAX_ATTEMPTS = 3;
 /** Backoff before each retry. Gives the reloaded WebView time to come up. */
 const RETRY_DELAY_MS = [700, 2000];
 
+/**
+ * Hard ceiling on ALL work for one photo, retries and backoff included.
+ *
+ * The inner layers each have their own timeouts, but this is the backstop that
+ * guarantees the "Saving..." UI always resolves one way or the other. Nothing
+ * below this line is allowed to hang the flow indefinitely.
+ */
+const PHOTO_ANALYSIS_TIMEOUT_MS = 40_000;
+
+/**
+ * Budget for the first analysis of a session, when the model may still be
+ * downloading (~17MB of WASM plus weights from a CDN).
+ *
+ * The 20s warm budget was timing out on cold start before detection had even
+ * begun — the failure looked like a detection problem but was really a download
+ * that had not finished.
+ */
+const COLD_START_TIMEOUT_MS = 60_000;
+
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)),
+      ms
+    );
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer)) as Promise<T>;
 }
 
 /**
@@ -71,9 +101,13 @@ async function detectWithRetry(provider: PoseProvider, imageUri: string) {
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     try {
-      return await provider.detectFromImage(imageUri, { silhouette: true });
+      console.log(`[analysis] detect attempt ${attempt + 1}/${MAX_ATTEMPTS}`);
+      const result = await provider.detectFromImage(imageUri, { silhouette: true });
+      console.log(`[analysis] detect ok (pose ${result ? "found" : "not found"})`);
+      return result;
     } catch (error) {
       lastError = error;
+      console.log(`[analysis] detect attempt ${attempt + 1} failed: ${String(error)}`);
 
       // A genuine analysis failure (bad image, unreadable file) won't be cured
       // by trying again — surface it immediately.
@@ -82,6 +116,8 @@ async function detectWithRetry(provider: PoseProvider, imageUri: string) {
       if (attempt === MAX_ATTEMPTS - 1) break;
 
       // Force a clean runtime, then wait for it to finish coming back up.
+      // restart() is a no-op if a recovery is already running, so this can't
+      // interrupt a reload the page itself triggered.
       provider.restart();
       await delay(RETRY_DELAY_MS[attempt] ?? 2000);
     }
@@ -125,12 +161,36 @@ export async function analyzeMeasurement(input: AnalysisInput): Promise<Analysis
   let front;
   let side = null;
   try {
-    front = await detectWithRetry(provider, input.frontMediaUri);
+    const budget = provider.isReady() ? PHOTO_ANALYSIS_TIMEOUT_MS : COLD_START_TIMEOUT_MS;
+    console.log(
+      `[analysis] front photo: starting (model ${provider.isReady() ? "ready" : "still loading"}, ${budget / 1000}s budget)`
+    );
+    front = await withTimeout(
+      detectWithRetry(provider, input.frontMediaUri),
+      budget,
+      "Front photo analysis"
+    );
+    console.log("[analysis] front photo: done");
+
     if (input.sideMediaUri) {
-      side = await detectWithRetry(provider, input.sideMediaUri);
+      console.log("[analysis] side photo: starting");
+      side = await withTimeout(
+        detectWithRetry(provider, input.sideMediaUri),
+        PHOTO_ANALYSIS_TIMEOUT_MS,
+        "Side photo analysis"
+      );
+      console.log("[analysis] side photo: done");
     }
   } catch (error) {
-    return { kind: "failed", reason: `Pose detection failed (${provider.name}): ${String(error)}` };
+    console.log(`[analysis] FAILED: ${String(error)}`);
+    // Record whether the model had finished loading — it is the difference
+    // between "too slow to detect" and "never finished downloading", and the
+    // stored record is often the only evidence available afterwards.
+    const state = provider.isReady() ? "model was loaded" : "model had NOT finished loading";
+    return {
+      kind: "failed",
+      reason: `Pose detection failed (${provider.name}; ${state}): ${String(error)}`,
+    };
   }
 
   if (!front) {
@@ -142,15 +202,23 @@ export async function analyzeMeasurement(input: AnalysisInput): Promise<Analysis
     };
   }
 
-  const computed = computeMeasurements(front, input.customerHeightCm, side);
-  if (!computed.ok) {
-    return { kind: "failed", reason: computed.reason };
-  }
+  // Guarded even though it's a pure function: an unexpected landmark shape
+  // throwing here would propagate out of analyzeMeasurement, which callers treat
+  // as total. A thrown error there left the record stuck at "pending" forever.
+  try {
+    const computed = computeMeasurements(front, input.customerHeightCm, side);
+    if (!computed.ok) {
+      return { kind: "failed", reason: computed.reason };
+    }
 
-  return {
-    kind: "success",
-    values: computed.values,
-    confidence: computed.confidence,
-    warnings: computed.warnings,
-  };
+    return {
+      kind: "success",
+      values: computed.values,
+      confidence: computed.confidence,
+      warnings: computed.warnings,
+    };
+  } catch (error) {
+    console.log(`[analysis] computation threw: ${String(error)}`);
+    return { kind: "failed", reason: `Could not compute measurements: ${String(error)}` };
+  }
 }

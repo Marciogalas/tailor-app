@@ -1,17 +1,30 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { View, Text, TextInput, StyleSheet, Pressable, Keyboard } from "react-native";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../navigation/AppNavigator";
 import { useCustomer, updateCustomer } from "../data/customerStore";
+
+type Props = NativeStackScreenProps<RootStackParamList, "CustomerProfile">;
 
 /** Rejects values outside a plausible adult standing height. */
 const MIN_HEIGHT_CM = 120;
 const MAX_HEIGHT_CM = 230;
 
-export default function CustomerProfileScreen() {
+export default function CustomerProfileScreen({ route }: Props) {
   const customer = useCustomer();
+  const heightInputRef = useRef<TextInput | null>(null);
   const [heightInput, setHeightInput] = useState(
     customer.heightCm ? String(customer.heightCm) : ""
   );
   const [error, setError] = useState<string | null>(null);
+
+  // Arriving from the camera precondition: focus the field so adding a height
+  // is a single tap away rather than a hunt down the screen.
+  useEffect(() => {
+    if (!route.params?.focusHeight) return;
+    const timer = setTimeout(() => heightInputRef.current?.focus(), 350);
+    return () => clearTimeout(timer);
+  }, [route.params?.focusHeight]);
 
   function handleSaveHeight() {
     const parsed = Number(heightInput.replace(",", "."));
@@ -51,6 +64,7 @@ export default function CustomerProfileScreen() {
       <View style={styles.fieldGroup}>
         <Text style={styles.label}>Height (cm)</Text>
         <TextInput
+          ref={heightInputRef}
           style={styles.input}
           keyboardType="numeric"
           placeholder="175"

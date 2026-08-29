@@ -72,6 +72,19 @@ allocates a mask nobody reads.
 backed by native bitmaps, and this runs once per analysis AND once per alignment
 sample, so leaving them to GC grows the native heap across a session.
 
+**Any handler that sets a busy/loading flag must release it in a `finally`, and
+race the await against a deadline.** A `try/finally` alone is not enough — it
+cannot rescue a promise that never settles, only a `Promise.race` can. The save
+handler has both (`SAVE_DEADLINE_MS`), because a straight line of awaits with the
+flag cleared only at the end left "Saving..." on screen permanently.
+
+**Every wait must be bounded.** The ready gate (`READY_TIMEOUT_MS`), each request
+(`REQUEST_TIMEOUT_MS`), and all work per photo including retries
+(`PHOTO_ANALYSIS_TIMEOUT_MS`) each have a timeout. An untimed `await` on the
+ready gate once hung the whole save flow on "Saving..." forever with no error.
+Recovery reloads are capped by `MAX_RECOVERIES` and guarded by a `recovering`
+flag, or a failing init re-fires fatal in an endless reload loop.
+
 **Retry only on runtime failures.** `detectWithRetry()` in measurementAnalysis.ts
 retries up to 3 attempts with 700ms/2000ms backoff, calling `provider.restart()`
 first. It gates on `isPoseRuntimeError()` — OOM, abort, timeout. "No person
@@ -101,6 +114,17 @@ still an open follow-up.
 Calibration: pose landmarks are pixels, so `CustomerProfile.heightCm` (set on
 CustomerProfileScreen) is required. Nose-to-ankle pixel span maps to ~0.881 of
 stature; that ratio calibrates every other distance.
+
+**Height is a PRECONDITION checked before camera access, not just at analysis
+time.** Both entry points enforce it: the HomeScreen card shows an alert instead
+of navigating, and CameraMeasurementScreen returns a gate screen ahead of the
+permission checks — so no camera permission is requested and no preview opens
+without a height on file. Both offer one tap to
+`CustomerProfile { focusHeight: true }`, which focuses the height field. The gate
+covers photo and live-scan modes alike, since both need calibration. The store is
+reactive, so saving a height and navigating back clears the gate with no extra
+steps. The post-analysis "Add your height in your profile first" failure is kept
+as a safety net for height being cleared mid-flow, but should now be rare.
 
 **Torso width/depth come from the SEGMENTATION MASK, not landmarks.** Landmarks
 sit at joints inside the body and can never describe its outline, which is what
@@ -162,8 +186,59 @@ Every camera-derived record must be labelled an estimate to be verified.
   per-frame analysis would require Vision Camera + a native module, which means
   leaving Expo Go.
 - `AlignmentState` includes `"unknown"`, which means "not sampled yet / sampling
-  failed" and must never be treated as a failure — gating capture on it would
-  make the button permanently dead.
+  failed". It is not a failure verdict, but capture IS blocked on it — see the
+  gate below. What must never happen is `unknown` leaving the button permanently
+  dead; the escape hatch is what makes blocking on it safe.
+- `AlignmentResult` also carries `reason` (`lighting` / `framing` / `distance` /
+  `facing` / ...) and a short `title`. The colour says how bad the pose is; the
+  reason says what KIND of problem it is, so "Lighting is too low" can be
+  presented as a different problem from "Feet are cut off". They are both red and
+  need opposite actions — telling someone in a dim room to step back just sends
+  them further into the dark. Add new checks with a reason, never a bare hint.
+
+### The pre-capture alignment gate (strictly enforced)
+The gate is a BLOCK, not a suggestion, and it applies **identically to the front
+photo and the side photo** — `captureFacing` changes what is demanded, never how
+strictly. This matters because an out-of-frame capture does not fail loudly:
+`calibrate()` in bodyMeasurements.ts falls back to `ASSUMED_DEPTH_RATIO` and
+saves a plausible-looking record built on a guess. Pre-capture is the last point
+where the customer can still fix it.
+
+- **One choke point.** `handleTakePhoto` and `handleStartRecording` both check
+  `gateRef.current.blocked` before doing anything. Shutter and self-timer both
+  route through there, so neither can be gated separately or forgotten.
+- **`gateRef` must stay a ref.** The countdown effect depends on
+  `handleTakePhoto`; if gate state entered that callback's dependency list its
+  identity would change on every alignment sample (~1.5s), tearing down and
+  recreating the 1s countdown timer each time and stalling the countdown.
+- **Full body in frame means IN THE FRAME.** MediaPipe extrapolates landmarks it
+  cannot see, so an ankle below the photo is still reported with usable
+  visibility — "detected" is not "in the picture". Nose and ankles are held to
+  `EXTENT_CONFIDENCE` (above the general bar, since they set the scale factor for
+  every measurement) and bounds-checked against `FRAME_EDGE_MARGIN`. The crown
+  and soles have no landmarks, so they are inferred from the nose/ankle span via
+  `CROWN_ABOVE_NOSE_RATIO` and `SOLE_BELOW_ANKLE_RATIO`.
+- **Lighting is checked FIRST**, via mean landmark confidence, because poor light
+  degrades every landmark at once and the positioning checks would otherwise
+  blame the symptom. That mean uses the BETTER of each left/right pair — in a
+  correct side profile the far shoulder, hip and ankle are legitimately occluded,
+  and averaging them in would report every good side pose as a lighting failure.
+- **Escape hatch.** After `MAX_BLOCKED_ATTEMPTS` (3) refusals a "Continue anyway
+  with reduced accuracy" button appears, behind a confirm. It is opt-in only,
+  never the result of just tapping capture while red. It persists across both
+  photos of one session (a room too small to frame a body is too small for both
+  shots) and resets when a new session starts. Records captured through it get an
+  "Captured without full-body alignment" note prepended — that note is additive,
+  so it survives changes to the disclaimer text it sits in front of.
+- **The shutter is greyed but NOT `disabled`** while blocked. A disabled button
+  swallows the tap, so it could neither explain the refusal nor count towards the
+  escape hatch — which would strand anyone who genuinely cannot go green.
+- **Live scan can only be gated at recording start.** Alignment sampling calls
+  `takePictureAsync`, which cannot run while `recordAsync` holds the capture
+  session, so there is no pose signal DURING a recording — "was the pose ever
+  green mid-clip" is not a question this camera stack can answer. The pose at
+  start is recorded in `recordingStartedAligned` and a clip that began out of
+  position is refused at save. Don't claim more than that.
 - **Self-timer**: 15s countdown for solo capture, with expo-haptics pulses at
   3-2-1 and at capture (the person is metres from the screen). Tapping cancels;
   leaving green mid-countdown cancels and says why. Works for both photo and

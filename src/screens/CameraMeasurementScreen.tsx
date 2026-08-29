@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   Image,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
+import type { StyleProp, ViewStyle } from "react-native";
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from "expo-camera";
 import type { CameraType } from "expo-camera";
 import { Directory, File, Paths } from "expo-file-system";
@@ -17,6 +19,7 @@ import { ALIGNMENT_MAX_WIDTH, toAnalysisDataUri } from "../services/pose/prepare
 import {
   evaluateAlignment,
   ALIGNMENT_COLORS,
+  UNKNOWN_ALIGNMENT,
   type AlignmentResult,
   type CaptureFacing,
 } from "../services/poseAlignment";
@@ -59,9 +62,106 @@ const SAMPLING_QUIET_SECONDS = 3;
 const ALIGNMENT_POLL_MS = 1500;
 
 /**
+ * Absolute ceiling on the save step, covering both photos plus overhead.
+ *
+ * analyzeMeasurement has its own internal timeouts, but a try/finally cannot
+ * rescue a promise that never settles at all — only a race can. This is the
+ * guarantee that "Saving..." always ends, whatever happens underneath.
+ *
+ * Must stay LARGER than the sum of the inner budgets (a 60s cold-start front
+ * photo plus a 20s side photo), or this fires first and masks the more specific
+ * error the inner layers would have produced.
+ */
+const SAVE_DEADLINE_MS = 120_000;
+
+/**
+ * Blocked capture attempts before the "continue anyway" escape hatch appears.
+ *
+ * The gate is strict on purpose, but it cannot be absolute: a small room, a
+ * phone that cannot be propped far enough back, or a ceiling too low to fit a
+ * standing adult are all real situations where no amount of shuffling produces a
+ * green state. Without a way out the feature would simply be unusable for those
+ * people. Three attempts is enough to be sure they are stuck rather than mid-
+ * adjustment, and the way out stays a deliberate, labelled choice.
+ */
+const MAX_BLOCKED_ATTEMPTS = 3;
+
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Analysis did not finish within ${Math.round(ms / 1000)}s`)), ms);
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer)) as Promise<T>;
+}
+
+/**
+ * Figure geometry. Declared as constants because the landmark markers are
+ * positioned from these offsets — hard-coding both would let them drift apart.
+ */
+const HEAD_SIZE = 46;
+const TORSO_W = 128;
+const TORSO_H = 150;
+const LEG_H = 170;
+const GAP = 6;
+
+/** Vertical offset of each labelled landmark from the top of the figure. */
+const MARK_HEAD = 0;
+const MARK_SHOULDERS = HEAD_SIZE + GAP;
+const MARK_HIPS = MARK_SHOULDERS + TORSO_H;
+const MARK_FEET = MARK_HIPS + GAP + LEG_H;
+const FIGURE_HEIGHT = MARK_FEET;
+
+/** Outline thickness. Heavy enough to read over a noisy camera feed. */
+const STROKE = 5;
+/** Dark backing drawn behind every stroke so it survives a light background. */
+const HALO_COLOR = "rgba(0,0,0,0.55)";
+
+/**
+ * One outline shape, drawn twice: a slightly larger dark copy behind, then the
+ * coloured stroke on top.
+ *
+ * The halo is what makes this legible in a real room — a bare bright stroke
+ * disappears against a white wall or a pale shirt, and a bare dark stroke
+ * disappears against shadow. The pair always has one visible edge.
+ */
+function GuideShape({
+  shape,
+  color,
+}: {
+  shape: StyleProp<ViewStyle>;
+  color: string;
+}) {
+  return (
+    <View>
+      <View
+        style={[
+          shape,
+          styles.halo,
+          { borderWidth: STROKE + 2, borderColor: HALO_COLOR },
+        ]}
+      />
+      <View style={[shape, { borderWidth: STROKE, borderColor: color }]} />
+    </View>
+  );
+}
+
+/** A tick and label naming which body landmark a part of the outline is. */
+function GuideMarker({ top, label, color }: { top: number; label: string; color: string }) {
+  return (
+    <View style={[styles.marker, { top: top - 8 }]} pointerEvents="none">
+      <View style={[styles.markerTick, { backgroundColor: color }]} />
+      <Text style={styles.markerLabel}>{label}</Text>
+    </View>
+  );
+}
+
+/**
  * Body outline drawn over the live preview so the customer knows where to
  * stand. Plain Views rather than SVG to avoid pulling in another dependency.
  * The outline colour is the alignment signal: red / yellow / green.
+ *
+ * Purely presentational — it renders what evaluateAlignment() decided and has
+ * no say in what counts as correctly positioned.
  */
 function SilhouetteOverlay({
   mode,
@@ -73,28 +173,68 @@ function SilhouetteOverlay({
   facing: CaptureFacing;
 }) {
   const color = ALIGNMENT_COLORS[alignment.state];
-  const tint = { borderColor: color };
+  const pulse = useRef(new Animated.Value(1)).current;
+
+  // Gentle breathing to draw the eye to the outline — but held steady once the
+  // pose is good, so movement always means "something still needs adjusting".
+  useEffect(() => {
+    if (alignment.state === "green") {
+      pulse.stopAnimation();
+      pulse.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 0.72, duration: 1100, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 1, duration: 1100, useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [alignment.state, pulse]);
 
   return (
     <View style={styles.overlay} pointerEvents="none">
-      <View style={styles.guide}>
-        <View style={[styles.guideHead, tint]} />
-        <View style={[styles.guideTorso, tint]} />
+      <Animated.View style={[styles.figure, { opacity: pulse }]}>
+        <GuideShape shape={styles.guideHead} color={color} />
+        <GuideShape shape={styles.guideTorso} color={color} />
         <View style={styles.guideLegs}>
-          <View style={[styles.guideLeg, tint]} />
-          <View style={[styles.guideLeg, tint]} />
+          <GuideShape shape={styles.guideLeg} color={color} />
+          <GuideShape shape={styles.guideLeg} color={color} />
         </View>
-      </View>
 
-      <Text style={[styles.overlayHint, { color }]}>
-        {alignment.state === "unknown"
-          ? mode === "video"
-            ? "Stand inside the outline, then turn slowly through a full circle."
-            : facing === "side"
-              ? "Turn 90° so your side faces the camera, arms hanging naturally."
-              : "Stand inside the outline, arms slightly away from your body."
-          : alignment.hint}
-      </Text>
+        {/* Named landmarks, so the shape reads as a body rather than a blob. */}
+        <GuideMarker top={MARK_HEAD} label="Head" color={color} />
+        <GuideMarker top={MARK_SHOULDERS} label="Shoulders" color={color} />
+        <GuideMarker top={MARK_HIPS} label="Hips" color={color} />
+        <GuideMarker top={MARK_FEET} label="Feet" color={color} />
+      </Animated.View>
+
+      <View style={styles.hintPill}>
+        {/* The title names the KIND of problem, so "Lighting is too low" can't
+            be mistaken for one more variation on "move about a bit". Lighting
+            gets its own tint because it is the one problem the customer cannot
+            solve by repositioning. */}
+        {alignment.title ? (
+          <Text
+            style={[
+              styles.overlayTitle,
+              { color: alignment.reason === "lighting" ? "#ffd129" : color },
+            ]}
+          >
+            {alignment.title}
+          </Text>
+        ) : null}
+        <Text style={styles.overlayHint}>
+          {alignment.state === "unknown"
+            ? mode === "video"
+              ? "Stand inside the outline, then turn slowly through a full circle."
+              : facing === "side"
+                ? "Turn 90° so your side faces the camera, arms hanging naturally."
+                : "Stand inside the outline, arms slightly away from your body."
+            : alignment.hint}
+        </Text>
+      </View>
     </View>
   );
 }
@@ -112,8 +252,22 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   const [elapsed, setElapsed] = useState(0);
   const [isBusy, setIsBusy] = useState(false);
   const [captured, setCaptured] = useState<Captured | null>(null);
-  const [alignment, setAlignment] = useState<AlignmentResult>({ state: "unknown", hint: "" });
+  const [alignment, setAlignment] = useState<AlignmentResult>(UNKNOWN_ALIGNMENT);
   const [countdown, setCountdown] = useState<number | null>(null);
+  // Capture attempts refused by the alignment gate for the CURRENT step. Drives
+  // the escape hatch; reset whenever the step changes.
+  const [blockedAttempts, setBlockedAttempts] = useState(0);
+  // Set only by the customer, via the escape hatch. Persists across both photos
+  // of one session: a room too small to frame a whole body is too small for the
+  // front shot and the side shot alike, so making them fail three more times
+  // between steps would be pure friction. Cleared when a new session starts.
+  const [gateOverridden, setGateOverridden] = useState(false);
+  // Whether anything in this session was actually captured out of position, as
+  // opposed to merely being permitted to be. Recorded on the saved measurement.
+  const overrodeAtCapture = useRef(false);
+  // Whether the pose was green when recordAsync started. See handleStartRecording
+  // for why this is the strongest claim a recording can make.
+  const recordingStartedAligned = useRef(false);
   // Front photo of the current two-step session, already persisted. Its presence
   // is what puts the flow on step 2.
   const [frontUri, setFrontUri] = useState<string | null>(null);
@@ -125,14 +279,89 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   /** Photo mode is a two-shot sequence; live scan is a single recording. */
   const step: 1 | 2 = mode === "photo" && frontUri ? 2 : 1;
   // NB: distinct from `facing` above, which is the lens (front/back camera).
+  // Both steps run the same gate; only the facing they demand differs.
   const captureFacing: CaptureFacing = step === 2 ? "side" : "front";
 
-  // Ask for camera access as soon as the screen opens.
+  // --- Capture gate ------------------------------------------------------
+  //
+  // Without a pose provider there is no alignment signal at all, so there is
+  // nothing to gate on and blocking would strand the camera on a judgement it
+  // can never make. That is the one case where capture stays open.
+  const poseAvailable = getPoseProvider() !== null;
+  const gateActive = poseAvailable && !gateOverridden;
+  const isAligned = alignment.state === "green";
+  /** True when the gate is refusing capture right now. */
+  const captureBlocked = gateActive && !isAligned;
+  const escapeHatchOffered = gateActive && blockedAttempts >= MAX_BLOCKED_ATTEMPTS;
+
+  // Each photo is framed separately, so a clean slate of attempts per step. The
+  // override itself deliberately survives — see where it is declared.
   useEffect(() => {
+    setBlockedAttempts(0);
+  }, [step, mode]);
+
+  /**
+   * Refuses a capture and explains why.
+   *
+   * Also counts towards the escape hatch, which is why the shutter stays
+   * tappable while greyed out rather than being `disabled`: a truly disabled
+   * button swallows the tap, so it could neither explain itself nor ever let
+   * someone genuinely stuck reach the way out.
+   */
+  const refuseCapture = useCallback(() => {
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    setBlockedAttempts((count) => count + 1);
+    Alert.alert(
+      alignment.title || "Not in position yet",
+      alignment.state === "unknown"
+        ? "Still checking your position — hold still for a moment and try again."
+        : `${alignment.hint}\n\nPhotos taken out of position produce measurements based on ` +
+          "assumptions rather than on your body.",
+      [{ text: "OK" }]
+    );
+  }, [alignment]);
+
+  /**
+   * The gate, reachable from the capture handlers without becoming a dependency
+   * of them.
+   *
+   * This has to be a ref. The countdown effect depends on handleTakePhoto, so if
+   * the gate entered that callback's dependency list its identity would change
+   * on every alignment sample (~1.5s) — tearing down and recreating the one-
+   * second countdown timer each time, which stalls the countdown outright.
+   */
+  const gateRef = useRef({ active: false, blocked: false, aligned: false, refuse: () => {} });
+  useEffect(() => {
+    gateRef.current = {
+      active: gateActive,
+      blocked: captureBlocked,
+      aligned: isAligned,
+      refuse: refuseCapture,
+    };
+  }, [gateActive, captureBlocked, isAligned, refuseCapture]);
+
+  const handleUseAnyway = useCallback(() => {
+    Alert.alert(
+      "Continue with reduced accuracy?",
+      "Your whole body isn't clearly in frame, so parts of the measurement will " +
+        "be assumed rather than measured — chest, waist and hip especially. The " +
+        "record will be marked accordingly.\n\nOnly do this if your room genuinely " +
+        "can't fit you in shot.",
+      [
+        { text: "Keep trying", style: "cancel" },
+        { text: "Continue anyway", onPress: () => setGateOverridden(true) },
+      ]
+    );
+  }, []);
+
+  // Ask for camera access as soon as the screen opens — but never before height
+  // is on file, or we would prompt for a permission the user cannot yet use.
+  useEffect(() => {
+    if (!customer.heightCm) return;
     if (cameraPermission && !cameraPermission.granted && cameraPermission.canAskAgain) {
       void requestCameraPermission();
     }
-  }, [cameraPermission, requestCameraPermission]);
+  }, [customer.heightCm, cameraPermission, requestCameraPermission]);
 
   // Elapsed-seconds counter shown while recording.
   useEffect(() => {
@@ -160,6 +389,19 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
 
   const handleTakePhoto = useCallback(async () => {
     if (isBusy) return;
+
+    // The single enforcement point for the alignment gate on stills. Both the
+    // shutter and the self-timer land here, and it applies identically to the
+    // front photo and the side photo — `captureFacing` is what differs, not the
+    // strictness. A photo taken out of position does not fail loudly; it quietly
+    // produces measurements built on assumed body depth.
+    if (gateRef.current.blocked) {
+      gateRef.current.refuse();
+      return;
+    }
+    // Permitted while out of position: only possible via the escape hatch, and
+    // the record must say so.
+    if (!gateRef.current.aligned) overrodeAtCapture.current = true;
 
     await waitForSampleToFinish();
 
@@ -190,6 +432,21 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
 
   const handleStartRecording = useCallback(async () => {
     if (isBusy) return;
+
+    // Live scan is gated on the same terms as a still.
+    //
+    // Note what this can and cannot promise. Alignment sampling calls
+    // takePictureAsync, which cannot run while recordAsync holds the capture
+    // session — so there is no pose signal DURING a recording, and "was the pose
+    // ever green mid-clip" is not a question this camera stack can answer. What
+    // is enforced is the pose at the moment recording starts, which is recorded
+    // on the clip so a scan begun out of position can never be treated as clean.
+    if (gateRef.current.blocked) {
+      gateRef.current.refuse();
+      return;
+    }
+    if (!gateRef.current.aligned) overrodeAtCapture.current = true;
+    recordingStartedAligned.current = gateRef.current.aligned;
 
     await waitForSampleToFinish();
     if (!cameraRef.current) {
@@ -249,6 +506,7 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
     // window with no camera contention. Sampling continues for the rest of the
     // countdown, which is what still allows an out-of-position abort.
     const inQuietWindow = countdown !== null && countdown <= SAMPLING_QUIET_SECONDS;
+    if (!customer.heightCm) return;
     if (captured || isRecording || isBusy || inQuietWindow || showTurnDemo) return;
     const provider = getPoseProvider();
     if (!provider) return;
@@ -298,7 +556,7 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [captured, isRecording, isBusy, countdown, captureFacing, showTurnDemo]);
+  }, [customer.heightCm, captured, isRecording, isBusy, countdown, captureFacing, showTurnDemo]);
 
   // Countdown ticks, with haptics on the last three seconds and at capture,
   // because the person is metres away and not looking at the screen.
@@ -319,25 +577,39 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   }, [countdown, mode, handleTakePhoto, handleStartRecording]);
 
   // Moving out of position mid-countdown aborts it and says why, rather than
-  // capturing a photo that analysis would reject anyway.
+  // capturing a photo that analysis would quietly measure against assumptions.
+  // Skipped once the gate is overridden — the customer has already said the
+  // green state is out of reach in their room, so cancelling on them repeatedly
+  // would just be the block they explicitly opted out of.
   useEffect(() => {
-    if (countdown === null) return;
-    if (alignment.state === "red" || alignment.state === "yellow") {
+    if (countdown === null || !gateActive) return;
+    if (alignment.state !== "green") {
       setCountdown(null);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-      Alert.alert("Timer cancelled", alignment.hint);
+      Alert.alert(
+        alignment.title ? `Timer cancelled — ${alignment.title.toLowerCase()}` : "Timer cancelled",
+        alignment.hint || "Your position changed before the photo was taken."
+      );
     }
-  }, [alignment, countdown]);
+  }, [alignment, countdown, gateActive]);
 
-  const canStartTimer = alignment.state === "green" || alignment.state === "unknown";
+  /**
+   * The timer refuses to start out of position, on both steps.
+   *
+   * Previously this also accepted "unknown", so a timer could be started before
+   * any sample had landed and fire 15 seconds later against a pose nobody had
+   * ever checked. With the escape hatch in place, blocking on unknown no longer
+   * risks a permanently dead button.
+   */
+  const canStartTimer = !captureBlocked;
 
   const handleStartTimer = useCallback(() => {
-    if (!canStartTimer) {
-      Alert.alert("Not in position yet", alignment.hint);
+    if (captureBlocked) {
+      refuseCapture();
       return;
     }
     setCountdown(COUNTDOWN_SECONDS);
-  }, [canStartTimer, alignment.hint]);
+  }, [captureBlocked, refuseCapture]);
 
   /**
    * Camera output lands in the cache directory, which the OS may clear at any
@@ -359,16 +631,38 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   const handleUseCapture = useCallback(async () => {
     if (!captured || isBusy) return;
 
+    // A live scan begun out of position is not usable evidence of anything. It
+    // cannot be salvaged after the fact either — there is no pose signal during
+    // a recording to fall back on — so it is refused here rather than saved as a
+    // clip that looks as good as any other in history.
+    // Only when the gate could actually judge: with no pose provider there is no
+    // green state to have reached, and refusing would kill live scan outright.
+    if (captured.mode === "video" && gateRef.current.active && !recordingStartedAligned.current) {
+      Alert.alert(
+        "Scan not usable",
+        "You weren't fully in frame when this recording started, so it can't be " +
+          "used for measurements. Record it again once the outline turns green.",
+        [{ text: "Record again", onPress: () => setCaptured(null) }]
+      );
+      return;
+    }
+
     // Step 1 of a photo capture: bank the front shot and move on to the side
     // profile. Nothing is written to history until both are in hand.
     if (captured.mode === "photo" && !frontUri) {
       setIsBusy(true);
-      const persisted = await persistMedia(captured.uri, `${sessionId}-front`, "photo");
-      setFrontUri(persisted);
-      setCaptured(null);
-      setAlignment({ state: "unknown", hint: "" });
-      setShowTurnDemo(true);
-      setIsBusy(false);
+      try {
+        console.log("[capture] front photo confirmed, persisting");
+        const persisted = await persistMedia(captured.uri, `${sessionId}-front`, "photo");
+        setFrontUri(persisted);
+        setCaptured(null);
+        setAlignment(UNKNOWN_ALIGNMENT);
+        setShowTurnDemo(true);
+      } finally {
+        // Released unconditionally: a throw here would otherwise strand the
+        // button on "Saving..." with no way out.
+        setIsBusy(false);
+      }
       return;
     }
 
@@ -377,6 +671,13 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
     const id = sessionId;
     const source: MeasurementSource = captured.mode === "photo" ? "camera-photo" : "camera-video";
     const profile = getCustomer();
+
+    // Everything from here to the finally is wrapped: this whole stretch used to
+    // be a straight line of awaits with setIsBusy(false) only at the end, so any
+    // throw left the button reading "Saving..." forever and the record stuck at
+    // pending-analysis. The UI state must be released no matter what happens.
+    let outcome: Awaited<ReturnType<typeof analyzeMeasurement>>;
+    try {
 
     // For a photo pair the front shot is already persisted; this capture is the
     // side one. For a video there is only ever the single file.
@@ -401,33 +702,63 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
       sideMediaUri,
       notes: captured.mode === "video" ? `${VIDEO_MAX_SECONDS}s turning scan` : undefined,
     };
+    console.log(`[capture] side photo confirmed; record ${id} created (pending)`);
     addMeasurement(record);
 
-    // Photos -> pose landmarks + silhouettes -> cm, calibrated against height.
-    const outcome = await analyzeMeasurement({
-      frontMediaUri,
-      sideMediaUri,
-      source,
-      customerHeightCm: profile.heightCm,
-    });
+      // Photos -> pose landmarks + silhouettes -> cm, calibrated against height.
+      console.log("[capture] analysis started");
+      outcome = await withDeadline(
+        analyzeMeasurement({
+          frontMediaUri,
+          sideMediaUri,
+          source,
+          customerHeightCm: profile.heightCm,
+        }),
+        SAVE_DEADLINE_MS
+      );
+      console.log(`[capture] analysis result: ${outcome.kind}`);
+    } catch (error) {
+      // analyzeMeasurement is meant to be total, but a bug in it must not strand
+      // the record at "pending" with no explanation.
+      console.log(`[capture] analysis threw: ${String(error)}`);
+      outcome = {
+        kind: "failed",
+        reason: `Analysis stopped unexpectedly: ${String(error)}`,
+      };
+    } finally {
+      setIsBusy(false);
+    }
+
+    // Captured past the alignment gate on purpose. Prepended rather than folded
+    // into the existing disclaimer, so it survives whatever that text becomes.
+    const overrideNote = overrodeAtCapture.current
+      ? "Captured without full-body alignment (continued anyway) — accuracy is reduced. "
+      : "";
 
     if (outcome.kind === "success") {
       updateMeasurement(id, {
         status: "complete",
         values: outcome.values,
         // Camera numbers are estimates; say so on the record itself.
-        notes: `Estimated from photo — verify before tailoring. ${outcome.warnings.join(" ")}`,
+        notes: `${overrideNote}Estimated from photo — verify before tailoring. ${outcome.warnings.join(" ")}`,
       });
     } else if (outcome.kind === "failed") {
-      updateMeasurement(id, { status: "analysis-failed", notes: outcome.reason });
+      updateMeasurement(id, { status: "analysis-failed", notes: `${overrideNote}${outcome.reason}` });
     }
 
-    setIsBusy(false);
+    console.log(`[capture] measurement ${id} saved`);
     setCaptured(null);
     // Start a fresh session so the next capture doesn't overwrite these files.
     setFrontUri(null);
     setShowTurnDemo(false);
     setSessionId(`m-${Date.now()}`);
+    // The gate goes back up for the next measurement. An override is a decision
+    // about one capture session, not a setting the customer has switched off.
+    setGateOverridden(false);
+    setBlockedAttempts(0);
+    overrodeAtCapture.current = false;
+    recordingStartedAligned.current = false;
+    setAlignment(UNKNOWN_ALIGNMENT);
 
     if (outcome.kind === "failed") {
       Alert.alert("Couldn't measure this photo", outcome.reason, [
@@ -449,7 +780,43 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
         { text: "View history", onPress: () => navigation.navigate("MeasurementHistory") },
       ]
     );
-  }, [captured, isBusy, navigation, persistMedia]);
+    // frontUri and sessionId were missing here: both are read above, and the
+    // callback only saw fresh values because `captured` happens to change in the
+    // same batch that sets them. Listed explicitly rather than left to that.
+  }, [captured, isBusy, navigation, persistMedia, frontUri, sessionId]);
+
+  // --- Height precondition -----------------------------------------------
+  //
+  // Deliberately ahead of the permission gates: pose landmarks are pixel
+  // positions, so without a known real-world length there is nothing to scale
+  // them by and the capture would be wasted. Reaching this screen without a
+  // height should be rare (HomeScreen blocks it), but back-navigation and deep
+  // links can still land here.
+
+  if (!customer.heightCm) {
+    return (
+      <View style={styles.permissionContainer}>
+        <Text style={styles.title}>Add your height first</Text>
+        <Text style={styles.body}>
+          We need your height to convert photos into accurate measurements. A
+          photo only gives positions in pixels — your height is the known length
+          that turns those into centimetres.
+        </Text>
+        <Pressable
+          style={styles.button}
+          onPress={() => navigation.navigate("CustomerProfile", { focusHeight: true })}
+        >
+          <Text style={styles.buttonText}>Add my height</Text>
+        </Pressable>
+        <Pressable
+          style={styles.secondaryButton}
+          onPress={() => navigation.navigate("NewMeasurement")}
+        >
+          <Text style={styles.secondaryButtonText}>Enter measurements manually instead</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   // --- Permission states -------------------------------------------------
 
@@ -545,6 +912,17 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
             </View>
           )}
 
+          {/* Last point before this is written to history, so the reduced-accuracy
+              path says so here too rather than only in the saved record. */}
+          {gateOverridden ? (
+            <View style={styles.reviewWarning}>
+              <Text style={styles.reviewWarningText}>
+                Taken without full-body alignment. Chest, waist and hip will be
+                partly assumed rather than measured — treat them as rough.
+              </Text>
+            </View>
+          ) : null}
+
           <Text style={styles.reviewHint}>
             {captured.mode === "photo" && !frontUri
               ? "Next you'll take a side-profile photo. Measurements are only calculated once both photos are captured."
@@ -598,19 +976,6 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
         </Pressable>
       ) : null}
 
-      {/* Without a height on file there is no way to scale pixels to cm. */}
-      {!customer.heightCm && mode === "photo" ? (
-        <Pressable
-          style={styles.calibrationBanner}
-          onPress={() => navigation.navigate("CustomerProfile")}
-        >
-          <Text style={styles.calibrationText}>
-            Add your height in My Profile so photos can be converted to
-            centimetres. Tap to set it.
-          </Text>
-        </Pressable>
-      ) : null}
-
       {/* Mode switch: the two capture options. */}
       <View style={styles.modeSwitch}>
         <Pressable
@@ -638,6 +1003,28 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
         </View>
       ) : null}
 
+      {/* Escape hatch. Appears only after MAX_BLOCKED_ATTEMPTS refusals, so it
+          is never the path of least resistance — but once someone is genuinely
+          stuck in a room that can't fit them, it is always reachable. */}
+      {escapeHatchOffered && !captured && countdown === null ? (
+        <Pressable style={styles.overrideButton} onPress={handleUseAnyway}>
+          <Text style={styles.overrideText}>Continue anyway with reduced accuracy</Text>
+          <Text style={styles.overrideSubText}>
+            Use this only if your room can't fit your whole body in shot
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {/* Confirmation that the gate is down, so "it let me through" is never a
+          silent state the customer has to infer. */}
+      {gateOverridden && !captured ? (
+        <View style={styles.overrideBanner}>
+          <Text style={styles.overrideBannerText}>
+            Alignment check off — results will be marked as reduced accuracy
+          </Text>
+        </View>
+      ) : null}
+
       <View style={styles.controls}>
         <Pressable
           style={styles.flipButton}
@@ -647,13 +1034,20 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
           <Text style={styles.flipText}>Flip</Text>
         </Pressable>
 
+        {/* Greyed out when the gate is refusing, but deliberately still
+            pressable: `disabled` would swallow the tap, so the button could
+            neither say why it refused nor count towards the escape hatch. */}
         {mode === "photo" ? (
-          <Pressable style={styles.shutter} onPress={() => void handleTakePhoto()} disabled={isBusy}>
-            <View style={styles.shutterInner} />
+          <Pressable
+            style={[styles.shutter, captureBlocked && styles.shutterBlocked]}
+            onPress={() => void handleTakePhoto()}
+            disabled={isBusy}
+          >
+            <View style={[styles.shutterInner, captureBlocked && styles.shutterInnerBlocked]} />
           </Pressable>
         ) : (
           <Pressable
-            style={styles.shutter}
+            style={[styles.shutter, captureBlocked && !isRecording && styles.shutterBlocked]}
             onPress={() => (isRecording ? handleStopRecording() : void handleStartRecording())}
           >
             <View style={isRecording ? styles.shutterStop : styles.shutterRecord} />
@@ -705,46 +1099,117 @@ const styles = StyleSheet.create({
   reviewVideoCard: { backgroundColor: "#f5f5f5", borderRadius: 12, padding: 16 },
   reviewVideoTitle: { fontSize: 16, fontWeight: "600", marginBottom: 8 },
   reviewHint: { fontSize: 13, color: "#777", marginTop: 16, lineHeight: 19 },
+  reviewWarning: {
+    marginTop: 16,
+    backgroundColor: "#fff6d9",
+    borderRadius: 10,
+    borderLeftWidth: 4,
+    borderLeftColor: "#e0a800",
+    padding: 12,
+  },
+  reviewWarningText: { fontSize: 13, color: "#5c4600", lineHeight: 19, fontWeight: "600" },
 
   cameraContainer: { flex: 1, backgroundColor: "#000" },
 
   overlay: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center" },
-  guide: { alignItems: "center", opacity: 0.85 },
+
+  figure: { alignItems: "center", height: FIGURE_HEIGHT, width: TORSO_W },
+
+  // The dark backing copy: same shape, scaled marginally larger, sitting behind.
+  halo: { position: "absolute", transform: [{ scale: 1.05 }] },
+
   guideHead: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    borderWidth: 2,
-    borderColor: "rgba(255,255,255,0.9)",
+    width: HEAD_SIZE,
+    height: HEAD_SIZE,
+    borderRadius: HEAD_SIZE / 2,
     borderStyle: "dashed",
   },
   guideTorso: {
-    width: 128,
-    height: 150,
+    width: TORSO_W,
+    height: TORSO_H,
     borderRadius: 20,
-    borderWidth: 2,
-    borderColor: "rgba(255,255,255,0.9)",
     borderStyle: "dashed",
-    marginTop: 6,
+    marginTop: GAP,
   },
-  guideLegs: { flexDirection: "row", marginTop: 6 },
+  guideLegs: { flexDirection: "row", marginTop: GAP },
   guideLeg: {
     width: 48,
-    height: 170,
+    height: LEG_H,
     borderRadius: 16,
-    borderWidth: 2,
-    borderColor: "rgba(255,255,255,0.9)",
     borderStyle: "dashed",
-    marginHorizontal: 6,
+    marginHorizontal: GAP,
+  },
+
+  // Landmark labels sit to the right of the figure, clear of the body outline.
+  marker: { position: "absolute", left: TORSO_W - 10, flexDirection: "row", alignItems: "center" },
+  markerTick: { width: 16, height: 2, borderRadius: 1 },
+  markerLabel: {
+    color: "#fff",
+    fontSize: 11,
+    fontWeight: "700",
+    marginLeft: 6,
+    // Dark pill keeps the label readable over a bright wall or patterned room.
+    backgroundColor: "rgba(0,0,0,0.6)",
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    overflow: "hidden",
+  },
+
+  // Hint moved onto its own dark pill: white-on-camera was unreadable against
+  // pale backgrounds, and tinting it with the alignment colour clashed with the
+  // now much brighter outline.
+  hintPill: {
+    marginTop: 26,
+    marginHorizontal: 28,
+    backgroundColor: "rgba(0,0,0,0.62)",
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+  },
+  overlayTitle: {
+    fontSize: 15,
+    fontWeight: "800",
+    textAlign: "center",
+    marginBottom: 3,
   },
   overlayHint: {
     color: "#fff",
-    fontSize: 13,
+    fontSize: 14,
+    fontWeight: "600",
     textAlign: "center",
-    marginTop: 22,
-    paddingHorizontal: 40,
-    lineHeight: 19,
+    lineHeight: 20,
   },
+
+  // Escape hatch, sat above the controls where it is reachable but not in the
+  // way. Muted rather than styled as a primary action — it is the lesser path.
+  overrideButton: {
+    position: "absolute",
+    bottom: 130,
+    alignSelf: "center",
+    marginHorizontal: 20,
+    backgroundColor: "rgba(0,0,0,0.65)",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    alignItems: "center",
+  },
+  overrideText: { color: "#fff", fontWeight: "700", fontSize: 13 },
+  overrideSubText: { color: "#ccc", fontSize: 11, marginTop: 3, textAlign: "center" },
+
+  overrideBanner: {
+    position: "absolute",
+    bottom: 130,
+    alignSelf: "center",
+    marginHorizontal: 20,
+    backgroundColor: "rgba(255,209,41,0.9)",
+    borderRadius: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+  },
+  overrideBannerText: { color: "#221a00", fontWeight: "700", fontSize: 12, textAlign: "center" },
 
   modeSwitch: {
     position: "absolute",
@@ -771,17 +1236,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     paddingHorizontal: 12,
   },
-  calibrationBanner: {
-    position: "absolute",
-    bottom: 130,
-    left: 20,
-    right: 20,
-    backgroundColor: "rgba(0,0,0,0.6)",
-    borderRadius: 10,
-    padding: 12,
-  },
-  calibrationText: { color: "#fff", fontSize: 12, lineHeight: 17, textAlign: "center" },
-
   recordingDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: "#e33", marginRight: 8 },
   recordingText: { color: "#fff", fontSize: 12, fontWeight: "600" },
 
@@ -838,6 +1292,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  // Unmistakably inert: dimmed and drained of colour while the gate refuses.
+  shutterBlocked: { borderColor: "rgba(255,255,255,0.35)" },
+  shutterInnerBlocked: { backgroundColor: "rgba(255,255,255,0.3)" },
   shutterInner: { width: 58, height: 58, borderRadius: 29, backgroundColor: "#fff" },
   shutterRecord: { width: 58, height: 58, borderRadius: 29, backgroundColor: "#e33" },
   shutterStop: { width: 30, height: 30, borderRadius: 5, backgroundColor: "#e33" },

@@ -13,7 +13,9 @@ export type RootStackParamList = {
   MeasurementHistory: undefined;
   NewMeasurement: undefined;
   CameraMeasurement: undefined;
-  CustomerProfile: undefined;
+  /** `focusHeight` opens the screen with the height field focused, so the
+   *  camera's height precondition is one tap from being satisfied. */
+  CustomerProfile: { focusHeight?: boolean } | undefined;
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();

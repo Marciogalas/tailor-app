@@ -6,8 +6,8 @@
  * knows about MediaPipe, TensorFlow, ExecuTorch or Vision Camera — swapping the
  * backend means registering a different provider, nothing else.
  *
- * No provider ships today. See docs in measurementAnalysis.ts for why, and
- * README/CLAUDE.md for the decision that is still outstanding.
+ * The provider in use is src/services/pose/PoseBridge.tsx — MediaPipe Tasks
+ * Vision as JS/WASM in a hidden WebView, registered at app start from App.tsx.
  */
 
 /** The 33-point BlazePose/MediaPipe landmark names we actually consume. */
@@ -104,6 +104,8 @@ export interface PoseProvider {
    * runtime failure — a WASM module that has aborted cannot be revived.
    */
   restart(): void;
+  /** Whether the model has finished loading. Callers use this to budget time. */
+  isReady(): boolean;
   /** Run pose detection over a saved image file. */
   detectFromImage(imageUri: string, options?: DetectOptions): Promise<PoseDetectionResult | null>;
   /**

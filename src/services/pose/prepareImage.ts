@@ -20,14 +20,22 @@ import { ImageManipulator, SaveFormat } from "expo-image-manipulator";
 /**
  * Long edge for final measurement analysis.
  *
- * 768 rather than 1024: the model runs at 256x256 internally and the mask comes
- * back at model resolution, so the extra pixels bought no accuracy and only
- * consumed heap. Lowered after the WASM module was still aborting at 1024.
+ * 512, walked down from 1024 -> 768 -> 512. The model runs at 256x256 internally
+ * and the mask returns at model resolution, so larger inputs buy no accuracy —
+ * they only cost heap and preprocessing time. On an older phone (WASM, possibly
+ * without SIMD) that preprocessing is the difference between a detect that fits
+ * in the time budget and one that does not.
  */
-export const ANALYSIS_MAX_WIDTH = 768;
+export const ANALYSIS_MAX_WIDTH = 512;
 
-/** Long edge for live alignment sampling — smaller again, since it runs repeatedly. */
-export const ALIGNMENT_MAX_WIDTH = 512;
+/**
+ * Long edge for live alignment sampling.
+ *
+ * Smaller than analysis: it runs every ~1.5s, needs no silhouette, and on an
+ * older phone a heavy poll loop steals CPU from the analysis detect that follows
+ * it. Lower resolution here is invisible in the red/yellow/green indicator.
+ */
+export const ALIGNMENT_MAX_WIDTH = 384;
 
 export async function toAnalysisDataUri(uri: string, maxWidth: number): Promise<string> {
   const context = ImageManipulator.manipulate(uri).resize({ width: maxWidth });

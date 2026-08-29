@@ -55,12 +55,46 @@ export const POSE_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
 <body>
+<!--
+  Classic script, deliberately BEFORE the module below.
+
+  If the module script fails to fetch or parse — no network, CDN blocked, ESM
+  unsupported — its own try/catch never runs, no message is ever sent, and the
+  host waits on a gate that will never resolve. That failure was completely
+  silent. These handlers run regardless and report it.
+-->
+<script>
+  window.__poseSend = function (payload) {
+    try {
+      window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+    } catch (e) {}
+  };
+
+  window.__poseSend({ type: "log", message: "page loaded, fetching model" });
+
+  // Capture phase catches resource failures (a <script> that 404s or times out).
+  window.addEventListener(
+    "error",
+    function (event) {
+      var detail = event && event.message ? event.message : "resource failed to load";
+      var where = event && event.filename ? " @ " + event.filename : "";
+      var target = event && event.target && event.target.src ? " src=" + event.target.src : "";
+      window.__poseSend({ type: "error", message: "Page error: " + detail + where + target });
+    },
+    true
+  );
+
+  window.addEventListener("unhandledrejection", function (event) {
+    window.__poseSend({
+      type: "error",
+      message: "Unhandled rejection: " + String(event && event.reason),
+    });
+  });
+</script>
 <script type="module">
 const INDICES = ${JSON.stringify(LANDMARK_INDICES)};
 
-function send(payload) {
-  window.ReactNativeWebView.postMessage(JSON.stringify(payload));
-}
+const send = window.__poseSend;
 
 let landmarker = null;
 
@@ -75,8 +109,11 @@ let segmentationEnabled = false;
 
 async function init() {
   try {
+    send({ type: "log", message: "importing tasks-vision" });
     const { FilesetResolver, PoseLandmarker } = await import("${CDN}");
+    send({ type: "log", message: "fetching wasm runtime (~11MB)" });
     const fileset = await FilesetResolver.forVisionTasks("${CDN}/wasm");
+    send({ type: "log", message: "fetching pose model (~5MB)" });
     landmarker = await PoseLandmarker.createFromOptions(fileset, {
       baseOptions: { modelAssetPath: "${MODEL_URL}" },
       runningMode: "IMAGE",
@@ -84,6 +121,7 @@ async function init() {
       outputSegmentationMasks: false,
     });
     segmentationEnabled = false;
+    send({ type: "log", message: "model loaded" });
     send({ type: "ready" });
   } catch (error) {
     send({ type: "error", message: "Pose model failed to load: " + String(error), fatal: true });
@@ -194,8 +232,26 @@ function extractSilhouette(masks, imageWidth, imageHeight) {
   return rows.length > 0 ? rows : null;
 }
 
-window.__detectPose = async function (requestId, dataUri, wantSilhouette) {
+/**
+ * Detection queue.
+ *
+ * A PoseLandmarker is not re-entrant: two overlapping detect() calls on the same
+ * instance can stall or corrupt its graph. An in-flight alignment sample can
+ * still be running when the analysis request arrives, so requests are chained
+ * rather than issued concurrently.
+ */
+let detectQueue = Promise.resolve();
+
+window.__detectPose = function (requestId, dataUri, wantSilhouette) {
+  detectQueue = detectQueue.then(function () {
+    return runDetect(requestId, dataUri, wantSilhouette);
+  }).catch(function () {});
+  return detectQueue;
+};
+
+async function runDetect(requestId, dataUri, wantSilhouette) {
   let result = null;
+  const startedAt = Date.now();
   try {
     if (!landmarker) {
       send({ type: "error", requestId, message: "Pose model is not ready yet." });
@@ -210,7 +266,12 @@ window.__detectPose = async function (requestId, dataUri, wantSilhouette) {
 
     const img = await decode(dataUri);
     const { source, width, height } = capSize(img);
+    const detectStart = Date.now();
     result = landmarker.detect(source);
+    send({
+      type: "log",
+      message: "detect(" + width + "x" + height + ", masks=" + (wantSilhouette ? "on" : "off") + ") took " + (Date.now() - detectStart) + "ms",
+    });
 
     const poses = result && result.landmarks ? result.landmarks : [];
     if (poses.length === 0) {
@@ -259,8 +320,9 @@ window.__detectPose = async function (requestId, dataUri, wantSilhouette) {
   } finally {
     // Runs on success, early return and error alike.
     closeMasks(result);
+    send({ type: "log", message: "request " + requestId + " total " + (Date.now() - startedAt) + "ms" });
   }
-};
+}
 
 init();
 </script>
