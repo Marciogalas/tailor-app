@@ -2,7 +2,7 @@ import { CustomerProfile, MeasurementSet } from "../types/measurement";
 
 export const mockCustomer: CustomerProfile = {
   id: "cust-1",
-  name: "Abdullah Al-Rashid",
+  name: "name",
   phone: "+966 5x xxx xxxx",
   preferredGarment: "thobe",
   createdAt: "2026-01-15T00:00:00.000Z",
@@ -17,6 +17,7 @@ export const mockMeasurementHistory: MeasurementSet[] = [
     garmentType: "thobe",
     takenAt: "2026-01-15T00:00:00.000Z",
     source: "manual",
+    status: "complete",
     values: { chestCm: 104, waistCm: 96, shoulderCm: 47, sleeveLengthCm: 62, garmentLengthCm: 142, neckCm: 40 },
   },
   {
@@ -25,6 +26,7 @@ export const mockMeasurementHistory: MeasurementSet[] = [
     garmentType: "thobe",
     takenAt: "2026-03-02T00:00:00.000Z",
     source: "manual",
+    status: "complete",
     values: { chestCm: 105, waistCm: 97, shoulderCm: 47, sleeveLengthCm: 62, garmentLengthCm: 142, neckCm: 40 },
   },
   {
@@ -32,8 +34,9 @@ export const mockMeasurementHistory: MeasurementSet[] = [
     customerId: "cust-1",
     garmentType: "thobe",
     takenAt: "2026-05-10T00:00:00.000Z",
-    source: "camera-ai",
+    source: "manual",
+    status: "complete",
     values: { chestCm: 106, waistCm: 98, shoulderCm: 47, sleeveLengthCm: 63, garmentLengthCm: 142, neckCm: 40 },
-    notes: "Auto-estimated, unconfirmed by tailor",
+    notes: "Confirmed by tailor at fitting",
   },
 ];

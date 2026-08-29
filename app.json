@@ -5,13 +5,34 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "assetBundlePatterns": ["**/*"],
+    "assetBundlePatterns": [
+      "**/*"
+    ],
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.yourteam.tailorapp"
+      "bundleIdentifier": "com.yourteam.tailorapp",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Tailor App uses the camera to photograph or scan your body outline so your measurements can be prepared for your tailor.",
+        "NSMicrophoneUsageDescription": "Live scan records a short video, and video recording requires microphone access. Audio is not used for measurements."
+      }
     },
     "android": {
-      "package": "com.yourteam.tailorapp"
-    }
+      "package": "com.yourteam.tailorapp",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Tailor App uses the camera to photograph or scan your body outline so your measurements can be prepared for your tailor.",
+          "microphonePermission": "Live scan records a short video, and video recording requires microphone access. Audio is not used for measurements.",
+          "recordAudioAndroid": true
+        }
+      ],
+      "expo-asset"
+    ]
   }
 }
