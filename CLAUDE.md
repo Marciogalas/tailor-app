@@ -52,9 +52,36 @@ layers, and they must stay separated:
 **Backend: MediaPipe Tasks Vision (JS/WASM) running in a hidden WebView** —
 `src/services/pose/PoseBridge.tsx`, mounted once in App.tsx. Deliberately NOT a
 native module: this keeps the project in Expo Go with no dev client and no Apple
-Developer account. `react-native-mediapipe` was rejected (last published Dec 2024,
-built against Vision Camera 3.x frame processors, no documented still-image API);
-the TensorFlow.js route is staler still.
+Developer account. The TensorFlow.js route is staler still.
+
+**Why `react-native-mediapipe` is not usable here — re-verified Aug 2026, against
+the shipped source, not the docs.** An earlier version of this file said it had
+"no documented still-image API". That was wrong: `PoseDetectionOnImage(imagePath,
+model, options)` exists and returns landmarks plus image dimensions. The real
+blocker is different and much harder:
+
+- **Segmentation masks are never serialised across the bridge.** Android
+  hardcodes `resultMap.putArray("segmentationMask", WritableNativeArray())` — an
+  empty array, under a singular key that does not even match the plural
+  `segmentationMasks` its own TypeScript declares. iOS has the mask mapping
+  commented out with "this is typically a float for every frame. Too much. It can
+  never go over the boundary", returning `"segmentationMasks": []`. The native
+  side really does compute them (`.setOutputSegmentationMasks` is plumbed
+  through); they are dropped at the JS boundary. The declared type `Mask[]` is
+  always empty in practice.
+- That kills this project specifically, because **torso width and depth come from
+  the mask**, not from landmarks. No mask means no chest/waist/hip circumference —
+  the entire reason the side photo exists.
+- The maintained-looking fork `react-native-mediapipe-posedetection` (RN 0.81,
+  TurboModule) fixes landmark `visibility`, which upstream also omits, but carries
+  the identical empty-mask stub.
+- Version drift compounds it: upstream is pinned at 0.6.0 (Dec 2024, RN 0.73,
+  Vision Camera ^4.5.3, worklets-core ^1.3.3), while Vision Camera 5.x moved to
+  Nitro modules and dropped worklets-core, so RNMP cannot run on current VC.
+
+Do not re-attempt this migration without first confirming a library actually
+returns mask pixel data to JS. The WASM/WebView path is not preferred on merit —
+it is the only option found so far that supplies masks at all.
 
 Rules for this bridge: keep PoseBridge mounted at the root — unmounting drops the
 loaded model. Images cross into the WebView as base64 data URIs, which is fine per

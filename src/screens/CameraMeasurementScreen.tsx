@@ -86,6 +86,24 @@ const SAVE_DEADLINE_MS = 120_000;
  */
 const MAX_BLOCKED_ATTEMPTS = 3;
 
+/**
+ * How long the pose must hold green before the countdown starts on its own.
+ *
+ * DERIVED from the poll interval, deliberately — it must outlast it. A single
+ * green sample can land while someone is still moving, passing through the right
+ * position rather than settling into it, and the point of the hold is to make a
+ * second sample agree before committing.
+ *
+ * A flat 1s (the first value tried) could not do that: alignment only updates
+ * every ALIGNMENT_POLL_MS, so a 1s hold expires in the gap between two samples
+ * and confirms nothing — it just delays acting on the same single reading. The
+ * hold has to span a sample to mean anything, hence poll interval plus a margin.
+ *
+ * If ALIGNMENT_POLL_MS ever changes, this follows it rather than silently
+ * becoming decorative again.
+ */
+const AUTO_START_HOLD_MS = ALIGNMENT_POLL_MS + 300;
+
 function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const deadline = new Promise<never>((_, reject) => {
@@ -167,10 +185,13 @@ function SilhouetteOverlay({
   mode,
   alignment,
   facing,
+  autoStartPending,
 }: {
   mode: CaptureMode;
   alignment: AlignmentResult;
   facing: CaptureFacing;
+  /** Green is being held and the timer is about to auto-start. */
+  autoStartPending: boolean;
 }) {
   const color = ALIGNMENT_COLORS[alignment.state];
   const pulse = useRef(new Animated.Value(1)).current;
@@ -210,12 +231,18 @@ function SilhouetteOverlay({
         <GuideMarker top={MARK_FEET} label="Feet" color={color} />
       </Animated.View>
 
-      <View style={styles.hintPill}>
+      <View style={[styles.hintPill, autoStartPending && { borderWidth: 2, borderColor: color }]}>
         {/* The title names the KIND of problem, so "Lighting is too low" can't
             be mistaken for one more variation on "move about a bit". Lighting
             gets its own tint because it is the one problem the customer cannot
-            solve by repositioning. */}
-        {alignment.title ? (
+            solve by repositioning.
+
+            While green is being held it is replaced by the auto-start notice, so
+            the countdown never appears to begin out of nowhere — the person is
+            metres from the screen and did not tap anything. */}
+        {autoStartPending ? (
+          <Text style={[styles.overlayTitle, { color }]}>Hold still — starting…</Text>
+        ) : alignment.title ? (
           <Text
             style={[
               styles.overlayTitle,
@@ -268,6 +295,12 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   // Whether the pose was green when recordAsync started. See handleStartRecording
   // for why this is the strongest claim a recording can make.
   const recordingStartedAligned = useRef(false);
+  // Whether an automatic countdown start is allowed right now. Cleared the
+  // moment any countdown begins, so one capture attempt can only auto-start
+  // once; see the re-arming effects below for what brings it back.
+  const [autoStartArmed, setAutoStartArmed] = useState(true);
+  // Green is currently being held and the countdown is about to fire.
+  const [autoStartPending, setAutoStartPending] = useState(false);
   // Front photo of the current two-step session, already persisted. Its presence
   // is what puts the flow on step 2.
   const [frontUri, setFrontUri] = useState<string | null>(null);
@@ -608,8 +641,81 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
       refuseCapture();
       return;
     }
+    // Disarm here rather than in the auto-start effect, so that a MANUAL start
+    // also consumes the attempt. Otherwise cancelling a manually started
+    // countdown while still stood in position would be immediately overridden by
+    // an automatic one, and the cancel would look broken.
+    setAutoStartArmed(false);
     setCountdown(COUNTDOWN_SECONDS);
   }, [captureBlocked, refuseCapture]);
+
+  /**
+   * Lets the auto-start effect below call the timer without taking it as a
+   * dependency.
+   *
+   * handleStartTimer's identity changes on every alignment sample (~1.5s),
+   * because refuseCapture closes over `alignment`. Depending on it directly
+   * would tear down and restart the hold on each sample — and since the hold is
+   * deliberately LONGER than the sampling interval, it would never once elapse.
+   * Same reasoning as gateRef above.
+   */
+  const startTimerRef = useRef(handleStartTimer);
+  useEffect(() => {
+    startTimerRef.current = handleStartTimer;
+  }, [handleStartTimer]);
+
+  /**
+   * Auto-start: a countdown begins on its own once the pose holds green.
+   *
+   * Deliberately EDGE-triggered, not level-triggered. Arming is cleared when a
+   * countdown starts and only restored by the effects below, so a person stood
+   * correctly in frame gets exactly one automatic countdown per capture attempt
+   * rather than a fresh one the instant they cancel.
+   *
+   * Note this keys off `isAligned`, a boolean, not the `alignment` object. The
+   * object is replaced on every sample even when the verdict is unchanged, which
+   * would reset the hold each time; the boolean only changes when the verdict
+   * does, so the hold measures genuinely continuous green.
+   */
+  const autoStartEligible =
+    isAligned &&
+    autoStartArmed &&
+    countdown === null &&
+    !captured &&
+    !isBusy &&
+    !isRecording &&
+    !showTurnDemo;
+
+  useEffect(() => {
+    if (!autoStartEligible) {
+      setAutoStartPending(false);
+      return;
+    }
+    setAutoStartPending(true);
+    const timer = setTimeout(() => {
+      setAutoStartPending(false);
+      startTimerRef.current();
+    }, AUTO_START_HOLD_MS);
+    return () => {
+      clearTimeout(timer);
+      setAutoStartPending(false);
+    };
+  }, [autoStartEligible]);
+
+  // Re-arm when the pose leaves green. This is what makes the trigger an edge:
+  // a fresh countdown needs a fresh arrival at green, so cancelling one while
+  // still in position does not immediately start another.
+  useEffect(() => {
+    if (!isAligned) setAutoStartArmed(true);
+  }, [isAligned]);
+
+  // Re-arm when a new capture attempt begins — a retake, or moving from the
+  // front photo to the side photo. Without this, someone who is still green
+  // from the previous shot would have to step out of frame and back to get
+  // another automatic countdown.
+  useEffect(() => {
+    if (!captured) setAutoStartArmed(true);
+  }, [captured, step, mode]);
 
   /**
    * Camera output lands in the cache directory, which the OS may clear at any
@@ -967,7 +1073,12 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
         </View>
       ) : null}
 
-      <SilhouetteOverlay mode={mode} alignment={alignment} facing={captureFacing} />
+      <SilhouetteOverlay
+        mode={mode}
+        alignment={alignment}
+        facing={captureFacing}
+        autoStartPending={autoStartPending}
+      />
 
       {countdown !== null ? (
         <Pressable style={styles.countdownOverlay} onPress={() => setCountdown(null)}>
