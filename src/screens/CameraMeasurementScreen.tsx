@@ -255,7 +255,8 @@ function SilhouetteOverlay({
         <Text style={styles.overlayHint}>
           {alignment.state === "unknown"
             ? mode === "video"
-              ? "Stand inside the outline, then turn slowly through a full circle."
+              ? "Stand inside the outline, then turn slowly through a full circle.\n" +
+                "Position checking isn't available in Live scan — line yourself up carefully."
               : facing === "side"
                 ? "Turn 90° so your side faces the camera, arms hanging naturally."
                 : "Stand inside the outline, arms slightly away from your body."
@@ -267,6 +268,17 @@ function SilhouetteOverlay({
 }
 
 export default function CameraMeasurementScreen({ navigation }: Props) {
+  // --- TEMPORARY DIAGNOSTICS (remove once the silent-sampling issue is closed) --
+  // Fires on the first render, before any effect, permission check or early
+  // return — so if this line is absent from Metro, the problem is that the
+  // terminal is not receiving this session's logs at all, not anything below.
+  // Ref-gated so it prints once rather than on every alignment update.
+  const loggedMount = useRef(false);
+  if (!loggedMount.current) {
+    loggedMount.current = true;
+    console.log("### LIVE SCAN SCREEN MOUNTED ###");
+  }
+
   const cameraRef = useRef<CameraView | null>(null);
   const customer = useCustomer();
 
@@ -321,7 +333,12 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   // nothing to gate on and blocking would strand the camera on a judgement it
   // can never make. That is the one case where capture stays open.
   const poseAvailable = getPoseProvider() !== null;
-  const gateActive = poseAvailable && !gateOverridden;
+  // Live scan cannot be gated at all: alignment sampling needs takePictureAsync,
+  // which does not work while the camera is configured for video (see the
+  // sampling effect). With no pose signal there is nothing to judge, so gating
+  // would refuse every recording forever — which is exactly what it did.
+  const alignmentAvailable = poseAvailable && mode !== "video";
+  const gateActive = alignmentAvailable && !gateOverridden;
   const isAligned = alignment.state === "green";
   /** True when the gate is refusing capture right now. */
   const captureBlocked = gateActive && !isAligned;
@@ -390,6 +407,11 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
   // Ask for camera access as soon as the screen opens — but never before height
   // is on file, or we would prompt for a permission the user cannot yet use.
   useEffect(() => {
+    // --- TEMPORARY DIAGNOSTICS ---
+    console.log(
+      `### PERMISSION STATE: camera=${cameraPermission ? (cameraPermission.granted ? "GRANTED" : "denied") : "loading"}` +
+        `, heightCm=${customer.heightCm ?? "MISSING"}, poseProvider=${getPoseProvider() ? "registered" : "NONE"} ###`
+    );
     if (!customer.heightCm) return;
     if (cameraPermission && !cameraPermission.granted && cameraPermission.canAskAgain) {
       void requestCameraPermission();
@@ -539,10 +561,47 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
     // window with no camera contention. Sampling continues for the rest of the
     // countdown, which is what still allows an out-of-position abort.
     const inQuietWindow = countdown !== null && countdown <= SAMPLING_QUIET_SECONDS;
-    if (!customer.heightCm) return;
-    if (captured || isRecording || isBusy || inQuietWindow || showTurnDemo) return;
+
+    // Alignment sampling is IMPOSSIBLE while CameraView is in video mode.
+    //
+    // Sampling calls takePictureAsync, and in video mode expo-camera adds an
+    // AVCaptureMovieFileOutput to the session and switches it to a video preset
+    // (CameraSessionManager.setCameraMode). Still capture then fails inside
+    // AVFoundation on every single attempt, surfacing as "Image could not be
+    // captured" — the delegate error path in CameraPhotoCapture.swift, which is
+    // a DIFFERENT exception from both the concurrent-capture guard and the
+    // not-ready guard. So this is not a race and not a readiness problem: still
+    // capture simply does not work in this mode, and retrying it faster or
+    // slower cannot help.
+    //
+    // Left unguarded it produced a failing capture every 1.5s forever, each one
+    // swallowed silently, which is what left the gate stuck on "unknown" and the
+    // record button permanently refusing.
+    if (mode === "video") {
+      console.log("### SAMPLING NOT STARTED: video mode — takePictureAsync cannot run here ###");
+      return;
+    }
+
+    // --- TEMPORARY DIAGNOSTICS ---
+    // Every guard below can stop sampling SILENTLY, which is indistinguishable
+    // from "the effect never ran" in the terminal. Name whichever one fires.
+    if (!customer.heightCm) {
+      console.log("### SAMPLING NOT STARTED: no customer height on file ###");
+      return;
+    }
+    if (captured || isRecording || isBusy || inQuietWindow || showTurnDemo) {
+      console.log(
+        `### SAMPLING NOT STARTED: captured=${Boolean(captured)} recording=${isRecording} ` +
+          `busy=${isBusy} quietWindow=${inQuietWindow} turnDemo=${showTurnDemo} ###`
+      );
+      return;
+    }
     const provider = getPoseProvider();
-    if (!provider) return;
+    if (!provider) {
+      console.log("### SAMPLING NOT STARTED: no pose provider registered ###");
+      return;
+    }
+    console.log(`### SAMPLING LOOP STARTED (provider=${provider.name}, every ${ALIGNMENT_POLL_MS}ms) ###`);
 
     let cancelled = false;
 
@@ -566,9 +625,30 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
         const dataUri = await toAnalysisDataUri(shot.uri, ALIGNMENT_MAX_WIDTH);
         if (cancelled) return;
         const detection = await provider.detectFromDataUri(dataUri);
-        if (!cancelled) setAlignment(evaluateAlignment(detection, captureFacing));
-      } catch {
-        // Best-effort only: a failed sample must never block actual capture.
+        if (!cancelled) {
+          const verdict = evaluateAlignment(detection, captureFacing);
+          // --- TEMPORARY DIAGNOSTICS ---
+          // Distinguishes "detection returned no person" (a real red verdict)
+          // from "detection threw", which the catch below now also reports.
+          const marks = detection?.landmarks;
+          const conf = marks
+            ? ["nose", "leftShoulder", "leftHip", "leftAnkle"]
+                .map((n) => (marks[n as keyof typeof marks]?.visibility ?? 0).toFixed(2))
+                .join("/")
+            : "-";
+          console.log(
+            `### SAMPLE OK: pose=${detection ? "found" : "NONE"} -> ${verdict.state}/${verdict.reason}` +
+              ` conf(nose/sh/hip/ank)=${conf} hint="${verdict.hint}" ###`
+          );
+          setAlignment(verdict);
+        }
+      } catch (error) {
+        // --- TEMPORARY DIAGNOSTICS ---
+        // This catch was previously EMPTY. Every failing sample — a WebView that
+        // never became ready, a detect timeout, an image-manipulation error —
+        // was swallowed with no output at all, which is why standing in frame
+        // produced total silence while the gate stayed stuck on "unknown".
+        console.log(`### SAMPLE FAILED: ${String(error)} ###`);
       } finally {
         // takePictureAsync still writes a file even when we only wanted base64.
         if (scratchUri) {
@@ -589,7 +669,9 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [customer.heightCm, captured, isRecording, isBusy, countdown, captureFacing, showTurnDemo]);
+    // `mode` is a dependency now: switching between Photo and Live scan has to
+    // start or stop sampling, since it decides whether stills can be taken.
+  }, [customer.heightCm, mode, captured, isRecording, isBusy, countdown, captureFacing, showTurnDemo]);
 
   // Countdown ticks, with haptics on the last three seconds and at capture,
   // because the person is metres away and not looking at the screen.
@@ -741,8 +823,11 @@ export default function CameraMeasurementScreen({ navigation }: Props) {
     // cannot be salvaged after the fact either — there is no pose signal during
     // a recording to fall back on — so it is refused here rather than saved as a
     // clip that looks as good as any other in history.
-    // Only when the gate could actually judge: with no pose provider there is no
-    // green state to have reached, and refusing would kill live scan outright.
+    // Only when the gate could actually judge. In practice this is now always
+    // false for video: alignment cannot be sampled in video mode at all, so
+    // `active` is false there and no recording is ever refused on pose grounds.
+    // Kept as a backstop in case sampling becomes possible during recording —
+    // refusing on a judgement we never made would just block every scan.
     if (captured.mode === "video" && gateRef.current.active && !recordingStartedAligned.current) {
       Alert.alert(
         "Scan not usable",

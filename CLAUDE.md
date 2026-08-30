@@ -329,12 +329,32 @@ where the customer can still fix it.
 - **The shutter is greyed but NOT `disabled`** while blocked. A disabled button
   swallows the tap, so it could neither explain the refusal nor count towards the
   escape hatch — which would strand anyone who genuinely cannot go green.
-- **Live scan can only be gated at recording start.** Alignment sampling calls
-  `takePictureAsync`, which cannot run while `recordAsync` holds the capture
-  session, so there is no pose signal DURING a recording — "was the pose ever
-  green mid-clip" is not a question this camera stack can answer. The pose at
-  start is recorded in `recordingStartedAligned` and a clip that began out of
-  position is refused at save. Don't claim more than that.
+- **Live scan CANNOT be gated at all — alignment sampling does not work in video
+  mode.** This is worse than "not during a recording", which is what this file
+  used to say. `CameraView mode="video"` makes expo-camera add an
+  `AVCaptureMovieFileOutput` and switch to a video preset
+  (`CameraSessionManager.setCameraMode`), and `takePictureAsync` then fails
+  inside AVFoundation on EVERY attempt with "Image could not be captured"
+  (`CameraImageCaptureException`, the delegate-error path in
+  `CameraPhotoCapture.swift`).
+  Diagnosing this took several rounds, so note what the error is NOT: expo-camera
+  raises a *different* exception for a concurrent capture and *another* for a
+  camera that is not ready yet ("Camera is not ready yet. Wait for
+  'onCameraReady'"). Getting `CameraImageCaptureException` specifically rules out
+  both a race and a readiness problem — so do not "fix" this with a
+  self-scheduling loop or an `onCameraReady` wait. There is already a re-entrancy
+  guard (`isSampling`); overlap was never the problem.
+  Consequences, all deliberate: sampling is skipped entirely when
+  `mode === "video"`; `alignmentAvailable` is false there so the capture gate is
+  inactive and cannot refuse a recording; and the overlay says position checking
+  is unavailable in Live scan. `recordingStartedAligned` therefore never becomes
+  meaningful for video — the save-time refusal is retained only as a backstop.
+  Before it was guarded, this fired a failing `takePictureAsync` every 1.5s
+  forever, each swallowed by an empty `catch`, which is why the gate sat on
+  "unknown" and refused every recording with no log output at all.
+- **Never leave the alignment sampler's `catch` empty.** It swallowed the above
+  for an entire debugging cycle. A best-effort path still has to say why it
+  failed.
 - **Self-timer**: 15s countdown for solo capture, with expo-haptics pulses at
   3-2-1 and at capture (the person is metres from the screen). Tapping cancels;
   leaving green mid-countdown cancels and says why. Works for both photo and
