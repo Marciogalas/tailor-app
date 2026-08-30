@@ -180,6 +180,75 @@ Every camera-derived record must be labelled an estimate to be verified.
   do complete show an "Estimate — verify" badge; analysis-failed records show
   the failure reason plus a retake prompt.
 
+### Turn scan (EXPERIMENTAL — alongside the photo flow, not replacing it)
+A second measurement pipeline that fuses many viewing angles instead of two fixed
+photos. `source: "camera-turn-scan"`, labelled "Turn scan (beta)" in history.
+The two-photo flow is untouched and remains the default; nothing is retired until
+this is proven on real devices.
+
+**Only the maths exists so far.** Both modules are pure and unit-tested
+(src/services/turnScan/), with NO capture layer wired up yet — see the blocker
+below.
+
+- `rotationTracking.ts` — estimates how far someone has turned from the apparent
+  shoulder span alone: a shoulder line of true width S projects to S*|cos phi|.
+  That gives |phi| but NOT its sign, and cannot tell facing-toward from
+  facing-away; our Landmark has no z, so there is no depth cue to break the tie.
+  Both ambiguities are resolved by CONTINUITY — start from a known front-facing
+  pose, assume one direction of turn, match each sample to the nearest candidate.
+  **Direction must filter candidates, then take the nearest — never maximise the
+  forward step.** Maximising looks right and is wrong: crossing profile the
+  candidates sit ~30 and ~180 degrees ahead, so it picks the half-turn every
+  time, then trips the implausible-step guard and rejects the sample. That bug
+  tracked 105 degrees of a full turn before it was caught by the tests.
+  Samples within a few degrees of profile are rejected outright: the span
+  collapses there and acos() amplifies pixel noise into tens of degrees.
+- `turnScanFusion.ts` — fits an ellipse per torso section across all angles.
+  h(phi)^2 = a^2 cos^2(phi-theta) + b^2 sin^2(phi-theta) expands to
+  h^2 = A + B cos 2phi + C sin 2phi, which is LINEAR in (A,B,C), so plain least
+  squares recovers the axes and orientation. Rejects blurred samples on landmark
+  confidence and requires angular COVERAGE, not just a sample count — twenty
+  views of one quadrant fit far worse than eight spread evenly.
+
+**Be accurate about why this is better.** The wins, in true order of size: noise
+averaging across many samples; and the fit residual as a genuine quality signal
+(two views determine an ellipse exactly, so front+side can never detect that the
+model is straining). Recovering the axis orientation is a real but MINOR gain —
+h(phi)^2 + h(phi+90)^2 = a^2 + b^2 exactly for any phi, so two perpendicular
+views always recover a^2+b^2 however the body is turned. A 20-degree misalignment
+costs front+side only 0.42cm on an 89cm chest; the worst case at 45 degrees costs
+0.98cm. An earlier version of this file oversold that point. None of this fixes
+the elliptical assumption itself, which remains the dominant error.
+
+**BLOCKER — the capture layer cannot be built as originally specified.**
+expo-camera exposes only takePictureAsync / recordAsync / stopRecording; there is
+no frame processor (verified against the installed .d.ts), and takePictureAsync
+cannot run while recordAsync holds the capture session. So there is no way to
+sample pose DURING a recording, and no video frame extraction exists in the
+dependency tree to do it afterwards. Sampling stills in a burst while the person
+turns is the only mechanism available without leaving Expo Go.
+
+**Capture is deliberately NOT built yet, and this is the order of work:**
+1. Confirm pose detection actually works on a real device. A turn scan needs
+   roughly 18 successful detects where a photo pair needs 2, so it cannot be
+   tested even once — let alone tuned for motion blur — until a single detect is
+   reliable. Building the capture choreography before that is writing blind.
+2. Then build it as a timed still burst (a photo every ~1.5s while the customer
+   turns, roughly 30s for a full circle), reusing the alignment gate to get them
+   positioned, the auto-start debounce to begin, and prepareImage.ts to downscale.
+3. When it lands it REPLACES "Live scan" rather than sitting beside it. That mode
+   records a clip nothing can analyse and its own comment calls it a placeholder
+   for "a future multi-angle pipeline" — this is that pipeline. Two similar
+   video-ish modes side by side would just be confusing. The two-photo flow is
+   untouched by any of this and stays the default.
+
+**Expected reliability is LOW on a first pass — do not oversell it.** The fusion
+maths is exact on synthetic data and fails closed, but rotation tracking is
+structurally fragile: with no z on our landmarks, continuity is the only thing
+resolving the angle ambiguities, so a pause, a reversal, or too fast a quarter
+turn breaks it and every later sample inherits the error. Motion blur is entirely
+unassessed without a device.
+
 ### Turn demo (between step 1 and step 2)
 - src/components/TurnDemo3D.tsx renders a figure rotating 0° -> 90° via expo-gl
   + three.js + expo-three, shown on a transition overlay after the front photo.

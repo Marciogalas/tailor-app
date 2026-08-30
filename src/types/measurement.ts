@@ -5,8 +5,15 @@ export type GarmentType = "thobe" | "abaya" | "suit" | "custom";
  *  - "manual"       : typed in by hand on NewMeasurementScreen
  *  - "camera-photo" : a single still captured in CameraMeasurementScreen
  *  - "camera-video" : a short multi-angle clip captured in "Live scan" mode
+ *  - "camera-turn-scan" : EXPERIMENTAL. Many samples taken while the customer
+ *    rotates through a full circle, fused across angles. Exists alongside the
+ *    two-photo flow, not in place of it — see CLAUDE.md.
  */
-export type MeasurementSource = "manual" | "camera-photo" | "camera-video";
+export type MeasurementSource =
+  | "manual"
+  | "camera-photo"
+  | "camera-video"
+  | "camera-turn-scan";
 
 /**
  * Lifecycle of a measurement set.

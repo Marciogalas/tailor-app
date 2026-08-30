@@ -47,9 +47,9 @@ const ASSUMED_DEPTH_RATIO = 0.72;
  *  - Hip girth is measured at the widest point of the seat, BELOW the hip
  *    landmark, hence the negative value.
  */
-const CHEST_HEIGHT_RATIO = 0.82;
-const WAIST_HEIGHT_RATIO = 0.42;
-const HIP_HEIGHT_RATIO = -0.08;
+export const CHEST_HEIGHT_RATIO = 0.82;
+export const WAIST_HEIGHT_RATIO = 0.42;
+export const HIP_HEIGHT_RATIO = -0.08;
 
 /** Shoulder span below this fraction of body height means the torso is turned. */
 const MIN_SHOULDER_TO_HEIGHT_RATIO = 0.13;
@@ -83,21 +83,21 @@ export interface ComputationFailure {
   reason: string;
 }
 
-function distance(a: Landmark, b: Landmark): number {
+export function distance(a: Landmark, b: Landmark): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function midpoint(a: Landmark, b: Landmark): Landmark {
+export function midpoint(a: Landmark, b: Landmark): Landmark {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, visibility: Math.min(a.visibility, b.visibility) };
 }
 
-function visible(landmarks: PoseLandmarks, name: LandmarkName): Landmark | null {
+export function visible(landmarks: PoseLandmarks, name: LandmarkName): Landmark | null {
   const landmark = landmarks[name];
   if (!landmark || landmark.visibility < MIN_LANDMARK_CONFIDENCE) return null;
   return landmark;
 }
 
-function round(value: number): number {
+export function round(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
@@ -115,7 +115,7 @@ function round(value: number): number {
  * ellipse. It is flatter at the back and asymmetric front-to-back, so this
  * tends to run slightly small on the chest and slightly large on the waist.
  */
-function ellipsePerimeter(a: number, b: number): number {
+export function ellipsePerimeter(a: number, b: number): number {
   return Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)));
 }
 
@@ -123,7 +123,7 @@ function ellipsePerimeter(a: number, b: number): number {
  * Body extent on the scan line nearest `y`, linearly interpolated between the
  * two bracketing rows. In a front photo this is width; in a side photo, depth.
  */
-function extentAtY(silhouette: SilhouetteRow[] | undefined, y: number): number | null {
+export function extentAtY(silhouette: SilhouetteRow[] | undefined, y: number): number | null {
   if (!silhouette || silhouette.length === 0) return null;
 
   let below: SilhouetteRow | null = null;
@@ -144,11 +144,11 @@ function extentAtY(silhouette: SilhouetteRow[] | undefined, y: number): number |
 }
 
 /** Interpolates a y between the hip line and the shoulder line. */
-function torsoY(hipY: number, shoulderY: number, ratio: number): number {
+export function torsoY(hipY: number, shoulderY: number, ratio: number): number {
   return hipY + (shoulderY - hipY) * ratio;
 }
 
-interface Calibrated {
+export interface Calibrated {
   cmPerPixel: number;
   hipY: number;
   shoulderY: number;
@@ -161,7 +161,7 @@ interface Calibrated {
  * will differ slightly between the front and side shots, so reusing the front
  * photo's scale on the side photo would bake that difference into the depths.
  */
-function calibrate(result: PoseDetectionResult, heightCm: number): Calibrated | ComputationFailure {
+export function calibrate(result: PoseDetectionResult, heightCm: number): Calibrated | ComputationFailure {
   const { landmarks, imageHeight } = result;
 
   const missing = REQUIRED.filter((name) => !visible(landmarks, name));

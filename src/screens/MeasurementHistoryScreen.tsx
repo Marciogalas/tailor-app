@@ -21,6 +21,9 @@ const SOURCE_LABEL: Record<MeasurementSource, string> = {
   manual: "Manual",
   "camera-photo": "Photo capture",
   "camera-video": "Live scan",
+  // Flagged as experimental in the list itself: these records are produced by a
+  // different, unproven pipeline and should not be mistaken for photo captures.
+  "camera-turn-scan": "Turn scan (beta)",
 };
 
 const STATUS_LABEL: Record<MeasurementStatus, string> = {
